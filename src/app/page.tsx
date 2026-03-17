@@ -456,7 +456,7 @@ export default function LebaranApp() {
                     className="relative w-48 h-48 mx-auto mb-6"
                   >
                     <img 
-                      src="/images/image-nonbg..png" 
+                      src="/images/image-nonbg.png" 
                       alt="Silaturahmi" 
                       className="w-full h-full object-contain"
                     />
