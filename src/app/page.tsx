@@ -2,7 +2,8 @@
 
 import React, { useState, useEffect, useRef } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { Send, User as UserIcon, LogOut, Moon, Sparkles, Heart } from "lucide-react";
+import { Send, User as UserIcon, LogOut, Moon, Sparkles, Heart, AlertCircle, X, Bell, BellOff } from "lucide-react";
+import { supabase } from "@/utils/supabase";
 
 // Types
 type User = {
@@ -47,7 +48,47 @@ export default function LebaranApp() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [inputText, setInputText] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
+  const [alertConfig, setAlertConfig] = useState<{
+    show: boolean;
+    title: string;
+    message: string;
+    type: "error" | "success" | "info";
+  }>({
+    show: false,
+    title: "",
+    message: "",
+    type: "info",
+  });
+  const [notifPermission, setNotifPermission] = useState<NotificationPermission>("default");
   const chatEndRef = useRef<HTMLDivElement>(null);
+
+  const showAlert = (title: string, message: string, type: "error" | "success" | "info" = "info") => {
+    setAlertConfig({ show: true, title, message, type });
+  };
+
+  // Request Notification Permission
+  const requestNotifPermission = async () => {
+    if ("Notification" in window) {
+      const permission = await Notification.requestPermission();
+      setNotifPermission(permission);
+      if (permission === "granted") {
+        new Notification("Notifikasi Aktif!", {
+          body: "Sekarang kamu akan menerima kabar dari keluarga.",
+          icon: "/favicon.ico"
+        });
+      }
+    }
+  };
+
+  // Function to show notification
+  const sendLocalNotification = (senderName: string, text: string) => {
+    if (notifPermission === "granted" && document.hidden) {
+      new Notification(`Pesan Baru dari ${senderName}`, {
+        body: text,
+        icon: "/favicon.ico",
+      });
+    }
+  };
 
   // Secure filtering: In a real app, this would be a DB query with RLS (Row Level Security)
   const privateMessages = messages.filter(msg => 
@@ -55,43 +96,133 @@ export default function LebaranApp() {
     (msg.senderId === selectedContact?.id && msg.receiverId === currentUser?.id)
   );
 
-  // Initialize Splash
+  // 1. Load User Session on Mount
   useEffect(() => {
-    const timer = setTimeout(() => setShowSplash(false), 3000);
-    return () => clearTimeout(timer);
+    const savedUser = localStorage.getItem("eid_hub_user");
+    if (savedUser) {
+      try {
+        setCurrentUser(JSON.parse(savedUser));
+      } catch (e) {
+        console.error("Gagal memuat sesi", e);
+      }
+    }
+    
+    if ("Notification" in window) {
+      setNotifPermission(Notification.permission);
+    }
   }, []);
+
+  // 2. Load Messages and Listen for Changes in Real-time from Supabase
+  useEffect(() => {
+    const fetchMessages = async () => {
+      const { data, error } = await supabase
+        .from('messages')
+        .select('*')
+        .order('timestamp', { ascending: true });
+
+      if (error) {
+        console.error("Gagal memuat pesan:", error);
+      } else if (data) {
+        setMessages(data);
+      }
+    };
+
+    fetchMessages();
+
+    // Subscribe to new messages
+    const channel = supabase
+      .channel('realtime_messages')
+      .on(
+        'postgres_changes', 
+        { event: 'INSERT', schema: 'public', table: 'messages' }, 
+        (payload) => {
+          const newMsg = payload.new as Message;
+          
+          setMessages((current) => {
+            // Avoid duplicates
+            if (current.find(m => m.id === newMsg.id)) return current;
+            
+            // Show notification if message is for us
+            // Note: We use currentUser from closure, but since this effect 
+            // depends on [currentUser], it will resubscribe properly.
+            if (currentUser && newMsg.receiverId === currentUser.id) {
+              sendLocalNotification(newMsg.senderName, newMsg.text);
+            }
+            
+            return [...current, newMsg];
+          });
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [currentUser, notifPermission]); // Re-subscribe when user or permission changes
 
   // Scroll to bottom
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [privateMessages]);
 
+  // Handle Splash Screen Timer correctly
+  useEffect(() => {
+    if (showSplash) {
+      const timer = setTimeout(() => setShowSplash(false), 3500);
+      return () => clearTimeout(timer);
+    }
+  }, [showSplash]);
+
   const handleLogin = (e: React.FormEvent) => {
     e.preventDefault();
     const user = ALL_MEMBERS.find(m => m.pin === pin);
     if (user) {
       setCurrentUser(user);
+      localStorage.setItem("eid_hub_user", JSON.stringify(user)); // Save session
       setShowWelcome(true);
+      requestNotifPermission();
     } else {
-      alert("PIN Salah! Silakan gunakan PIN unik Anda.");
+      showAlert("Akses Ditolak", "PIN yang kamu masukkan salah nih. Coba cek lagi yaa!", "error");
     }
   };
 
-  const handleSendMessage = (e: React.FormEvent) => {
+  const handleLogout = () => {
+    setCurrentUser(null);
+    setSelectedContact(null);
+    setPin("");
+    localStorage.removeItem("eid_hub_user"); // Clear session
+  };
+
+  const clearChatHistory = () => {
+    if (confirm("Hapus semua riwayat chat?")) {
+      setMessages([]);
+      localStorage.removeItem("eid_hub_messages");
+      showAlert("Dibersihkan", "Semua riwayat chat telah dihapus.", "success");
+    }
+  };
+
+  const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!inputText.trim() || !currentUser || !selectedContact) return;
 
-    const newMessage: Message = {
-      id: Date.now().toString(),
+    const newMessage = {
       senderId: currentUser.id,
       senderName: currentUser.name,
       receiverId: selectedContact.id,
       text: inputText,
-      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      timestamp: new Date().toISOString(),
     };
 
-    setMessages([...messages, newMessage]);
-    setInputText("");
+    const { error } = await supabase
+      .from('messages')
+      .insert([newMessage]);
+
+    if (error) {
+      console.error("Gagal mengirim pesan:", error);
+      showAlert("Gagal Kirim", "Pesan gagal terkirim karena masalah koneksi.", "error");
+    } else {
+      setInputText("");
+    }
   };
 
   if (showSplash) {
@@ -120,8 +251,26 @@ export default function LebaranApp() {
               <Sparkles size={40} />
             </motion.div>
           </div>
-          <h1 className="text-accent text-4xl font-serif font-bold mb-2 tracking-widest">GEMA RAMADHAN</h1>
-          <p className="text-accent/80 font-sans tracking-[0.2em] text-sm uppercase">Silaturahmi di Hari Fitri</p>
+          <h1 className="text-accent text-4xl font-serif font-bold mb-2 tracking-widest">Eid Hub</h1>
+          <p className="text-accent/80 font-sans tracking-[0.2em] text-sm uppercase">Gaada kata susah lagi buat bermaaf-maafan</p>
+          
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            transition={{ delay: 1 }}
+            className="mt-8 flex justify-center"
+          >
+            <div className="flex gap-1">
+              {[1, 2, 3].map((i) => (
+                <motion.div
+                  key={i}
+                  animate={{ scale: [1, 1.5, 1], opacity: [0.3, 1, 0.3] }}
+                  transition={{ repeat: Infinity, duration: 1, delay: i * 0.2 }}
+                  className="w-2 h-2 rounded-full bg-accent"
+                />
+              ))}
+            </div>
+          </motion.div>
         </motion.div>
       </div>
     );
@@ -141,14 +290,14 @@ export default function LebaranApp() {
               <Sparkles size={40} />
             </div>
             <h2 className="text-3xl font-serif font-bold text-primary mb-3">Akses Keluarga</h2>
-            <p className="text-primary/60 text-sm">Masukkan PIN unik Anda untuk masuk ke sistem pesan pribadi.</p>
+            <p className="text-primary/60 text-sm">Masukkan PIN yang udah dikasih Kikik yaa.</p>
           </motion.div>
 
           <form onSubmit={handleLogin} className="space-y-6">
             <input
               type="password"
-              placeholder="Masukkan PIN Anda"
-              className="w-full p-5 rounded-2xl border border-primary/10 bg-white placeholder:text-primary/20 focus:outline-none focus:ring-2 focus:ring-accent transition-all text-center text-xl font-bold"
+              placeholder="Masukkan PIN disini yaa"
+              className="w-full p-5 rounded-2xl border border-primary/10 bg-white placeholder:text-primary/20 focus:outline-none focus:ring-2 focus:ring-accent tracking-wider transition-all text-center text-xl font-bold"
               value={pin}
               onChange={(e) => setPin(e.target.value)}
               autoFocus
@@ -164,6 +313,63 @@ export default function LebaranApp() {
           <p className="text-center mt-12 text-[16px] text-primary/30 leading-relaxed max-w-[260px] mx-auto italic">
             "Dan bertaqwalah kepada Allah yang dengan nama-Nya kamu saling meminta, dan peliharalah hubungan kekeluargaan."
           </p>
+          
+          <AnimatePresence>
+            {alertConfig.show && (
+              <motion.div
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                className="fixed inset-0 z-[300] flex items-center justify-center p-4 bg-primary/40 backdrop-blur-sm"
+              >
+                <motion.div
+                  initial={{ scale: 0.9, y: 20, opacity: 0 }}
+                  animate={{ scale: 1, y: 0, opacity: 1 }}
+                  exit={{ scale: 0.9, y: 20, opacity: 0 }}
+                  className="bg-white rounded-3xl p-6 shadow-2xl max-w-[320px] w-full text-center relative overflow-hidden"
+                >
+                  <div className={`absolute top-0 left-0 w-full h-1.5 ${
+                    alertConfig.type === 'error' ? 'bg-red-500' : 
+                    alertConfig.type === 'success' ? 'bg-green-500' : 'bg-accent'
+                  }`} />
+                  
+                  <button 
+                    onClick={() => setAlertConfig(prev => ({ ...prev, show: false }))}
+                    className="absolute top-4 right-4 text-primary/20 hover:text-primary transition-colors"
+                  >
+                    <X size={20} />
+                  </button>
+
+                  <div className={`w-16 h-16 mx-auto mb-4 rounded-full flex items-center justify-center ${
+                    alertConfig.type === 'error' ? 'bg-red-50 text-red-500' : 
+                    alertConfig.type === 'success' ? 'bg-green-50 text-green-500' : 'bg-accent/10 text-accent'
+                  }`}>
+                    <AlertCircle size={32} />
+                  </div>
+
+                  <h4 className="text-xl font-serif font-bold text-primary mb-2">
+                    {alertConfig.title}
+                  </h4>
+                  <p className="text-sm text-primary/60 mb-6 leading-relaxed">
+                    {alertConfig.message}
+                  </p>
+
+                  <button
+                    onClick={() => setAlertConfig(prev => ({ ...prev, show: false }))}
+                    className={`w-full py-3 rounded-xl font-bold transition-all active:scale-95 ${
+                      alertConfig.type === 'error' 
+                        ? 'bg-red-500 text-white shadow-lg shadow-red-200' 
+                        : alertConfig.type === 'success'
+                        ? 'bg-green-500 text-white shadow-lg shadow-green-200'
+                        : 'bg-primary text-accent shadow-lg'
+                    }`}
+                  >
+                    Oke, Sip!
+                  </button>
+                </motion.div>
+              </motion.div>
+            )}
+          </AnimatePresence>
         </div>
       </div>
     );
@@ -204,8 +410,24 @@ export default function LebaranApp() {
                 </button>
               )}
               <button 
-                onClick={() => setCurrentUser(null)}
+                onClick={() => {
+                  if (notifPermission !== "granted") {
+                    requestNotifPermission();
+                  } else {
+                    showAlert("Notifikasi Aktif", "Kamu sudah mengizinkan notifikasi. Kamu akan menerima pesan saat tab sedang tidak dibuka.", "success");
+                  }
+                }}
+                className={`p-2 rounded-full transition-colors ${
+                  notifPermission === "granted" ? "text-accent bg-white/10" : "text-white/20 hover:bg-white/10"
+                }`}
+                title={notifPermission === "granted" ? "Notifikasi Aktif" : "Aktifkan Notifikasi"}
+              >
+                {notifPermission === "granted" ? <Bell size={18} /> : <BellOff size={18} />}
+              </button>
+              <button 
+                onClick={handleLogout}
                 className="p-2 hover:bg-white/10 rounded-full transition-colors"
+                title="Keluar Akun"
               >
                 <LogOut size={18} />
               </button>
@@ -240,7 +462,7 @@ export default function LebaranApp() {
                     />
                   </motion.div>
 
-                  <h3 className="text-2xl font-serif font-bold text-primary mb-3">Selamat Datang!</h3>
+                  <h3 className="text-2xl font-serif font-bold text-primary mb-3">Assalamualaikum Semuanyaaa!!</h3>
                   <div className="space-y-4 text-sm text-primary/70 leading-relaxed mb-8 text-left">
                     <p className="flex gap-3">
                       <span className="text-accent font-bold">1.</span>
@@ -388,7 +610,9 @@ export default function LebaranApp() {
                             {msg.senderId === currentUser.id ? "Anda" : msg.senderName}
                           </span>
                           <span className="text-[8px] opacity-30">•</span>
-                          <span className="text-[8px] opacity-30">{msg.timestamp}</span>
+                          <span className="text-[8px] opacity-30">
+                            {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                          </span>
                         </div>
                         <div
                           className={`max-w-[85%] p-3 rounded-2xl shadow-sm text-xs ${
@@ -424,6 +648,62 @@ export default function LebaranApp() {
                     </button>
                   </form>
                 </footer>
+              </motion.div>
+            )}
+          </AnimatePresence>
+          <AnimatePresence>
+            {alertConfig.show && (
+              <motion.div
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                className="fixed inset-0 z-[300] flex items-center justify-center p-4 bg-primary/40 backdrop-blur-sm"
+              >
+                <motion.div
+                  initial={{ scale: 0.9, y: 20, opacity: 0 }}
+                  animate={{ scale: 1, y: 0, opacity: 1 }}
+                  exit={{ scale: 0.9, y: 20, opacity: 0 }}
+                  className="bg-white rounded-3xl p-6 shadow-2xl max-w-[320px] w-full text-center relative overflow-hidden"
+                >
+                  <div className={`absolute top-0 left-0 w-full h-1.5 ${
+                    alertConfig.type === 'error' ? 'bg-red-500' : 
+                    alertConfig.type === 'success' ? 'bg-green-500' : 'bg-accent'
+                  }`} />
+                  
+                  <button 
+                    onClick={() => setAlertConfig(prev => ({ ...prev, show: false }))}
+                    className="absolute top-4 right-4 text-primary/20 hover:text-primary transition-colors"
+                  >
+                    <X size={20} />
+                  </button>
+
+                  <div className={`w-16 h-16 mx-auto mb-4 rounded-full flex items-center justify-center ${
+                    alertConfig.type === 'error' ? 'bg-red-50 text-red-500' : 
+                    alertConfig.type === 'success' ? 'bg-green-50 text-green-500' : 'bg-accent/10 text-accent'
+                  }`}>
+                    <AlertCircle size={32} />
+                  </div>
+
+                  <h4 className="text-xl font-serif font-bold text-primary mb-2">
+                    {alertConfig.title}
+                  </h4>
+                  <p className="text-sm text-primary/60 mb-6 leading-relaxed">
+                    {alertConfig.message}
+                  </p>
+
+                  <button
+                    onClick={() => setAlertConfig(prev => ({ ...prev, show: false }))}
+                    className={`w-full py-3 rounded-xl font-bold transition-all active:scale-95 ${
+                      alertConfig.type === 'error' 
+                        ? 'bg-red-500 text-white shadow-lg shadow-red-200' 
+                        : alertConfig.type === 'success'
+                        ? 'bg-green-500 text-white shadow-lg shadow-green-200'
+                        : 'bg-primary text-accent shadow-lg'
+                    }`}
+                  >
+                    Oke, Sip!
+                  </button>
+                </motion.div>
               </motion.div>
             )}
           </AnimatePresence>
